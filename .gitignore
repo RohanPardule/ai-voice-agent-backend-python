@@ -1,5 +1,7 @@
 .env
 .env.local
+firebase-service-account.json
+*firebase*.json
 __pycache__/
 *.py[cod]
 *.pyo

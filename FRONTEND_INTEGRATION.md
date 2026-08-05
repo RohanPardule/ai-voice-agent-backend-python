@@ -40,13 +40,20 @@ Swagger UI: http://localhost:8000/docs
 
 ### POST `/api/session/token` (recommended)
 
-**Request body (all optional):**
+**Request body (all optional — leave empty for voice-only flow):**
+
+```json
+{}
+```
+
+The AI will ask for language and service by voice. Do **not** pass `language` or `context` from the client unless you have a special override.
+
+Optional override example:
 
 ```json
 {
   "language": "en",
-  "voice": "marin",
-  "context": "The user selected AI Agents & Automation."
+  "voice": "marin"
 }
 ```
 
@@ -64,7 +71,7 @@ Swagger UI: http://localhost:8000/docs
 
 **Save `call_id`** — you need it to listen for backend hangup commands.
 
-Pass `context` after your UI collects language + service so the agent continues naturally.
+The AI handles language and service selection by voice. **No client-side pickers needed.**
 
 ---
 
@@ -79,9 +86,7 @@ const tokenRes = await fetch(`${BACKEND}/api/session/token`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
-    language: "en",
-    voice: "marin",
-    context: "User chose Flutter mobile app development.",
+    user_id: getUserId(),  // stable id from localStorage — loads memory if Firebase enabled
   }),
 });
 const { token, call_id } = await tokenRes.json();
@@ -129,21 +134,86 @@ const sdpRes = await fetch(REALTIME_CALLS_URL, {
 await pc.setRemoteDescription({ type: "answer", sdp: await sdpRes.text() });
 ```
 
-### Step 3 — Seed conversation after connect
+### Step 3 — AI greets first + tool calls (required)
 
-Your UI should handle welcome, language pick, and first service question **before** or **right after** connect. Then push context via `context` in the token request, or send a text item on the data channel:
+**Turn-taking:** Backend uses `server_vad` + `create_response: true` so after you stop speaking the AI should reply on its own. Do **not** set `turn_detection` to `null` or `create_response: false` in a frontend `session.update`.
+
+When the data channel opens, trigger the agent to speak first. **Do not** send a fake user message.
 
 ```javascript
 dc.onopen = () => {
   dc.send(JSON.stringify({
-    type: "conversation.item.create",
-    item: {
-      type: "message",
-      role: "user",
-      content: [{ type: "input_text", text: "I want help with AI workflow automation." }],
+    type: "response.create",
+    response: {
+      instructions: "Say exactly: Hello, welcome to Radisson Hotel Goa. In which language would you like to continue? Do not narrate any process.",
     },
   }));
-  dc.send(JSON.stringify({ type: "response.create" }));
+};
+```
+
+### Handle LangChain catalog tools (MongoDB) — REQUIRED for low latency
+
+**Why you hear silence, then “hello” unlocks the answer:**  
+After a tool runs, OpenAI will **not** speak until the frontend sends `response.create`. If you only send `function_call_output` and skip `response.create`, the AI keeps listening. When you later say “hello”, VAD fires a response and it finally speaks the old room/property result.
+
+**Do this every time tools finish:**
+
+```javascript
+dc.onmessage = async (e) => {
+  const event = JSON.parse(e.data);
+
+  // Do NOT response.cancel on function_call — it can drop the turn and cause
+  // silence until the guest says "hello". Just run the tool and speak.
+
+  if (event.type === "response.function_call_arguments.done") {
+    const toolRes = await fetch(`${BACKEND}/api/tools/execute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: event.name,
+        arguments: event.arguments,
+      }),
+    });
+    const { result } = await toolRes.json();
+
+    dc.send(JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: event.call_id,
+        output: JSON.stringify(result ?? { ok: false }),
+      },
+    }));
+
+    // REQUIRED — without this, AI stays silent until the next user utterance
+    dc.send(JSON.stringify({
+      type: "response.create",
+      response: {
+        instructions:
+          "Answer the guest's last question NOW using tool results. " +
+          "Do not wait for another prompt. No Hello/हैलो. No searching/waiting lines. " +
+          "Short receptionist answer + at most one question.",
+      },
+    }));
+  }
+};
+```
+
+Checklist:
+1. `function_call_arguments.done` → `POST /api/tools/execute`
+2. Immediately `conversation.item.create` with `function_call_output`
+3. Immediately `response.create` (this is what makes it speak)
+4. Do **not** rely on the guest saying hello to “unlock” the answer
+
+Wait for `session.created` before the opening greeting `response.create` if needed:
+
+```javascript
+dc.onmessage = (e) => {
+  const event = JSON.parse(e.data);
+  if (event.type === "session.created" && !greetingSent) {
+    greetingSent = true;
+    dc.send(JSON.stringify({ type: "response.create" }));
+  }
 };
 ```
 
@@ -275,9 +345,7 @@ const offer = await pc.createOffer();
 await pc.setLocalDescription(offer);
 
 const params = new URLSearchParams({
-  language: "en",
   voice: "marin",
-  context: "User selected enterprise web apps.",
 });
 
 const sdpRes = await fetch(
@@ -296,14 +364,121 @@ await pc.setRemoteDescription({ type: "answer", sdp: await sdpRes.text() });
 
 ## UI responsibilities (client-side)
 
-1. **Pre-call screen**: welcome, language selector, service selector (or careers path).
-2. **Call screen**: mic button, mute, end call, optional live transcript from data channel events.
-3. **Backend hangup**: save `call_id` from token response → open WebSocket `/api/calls/{call_id}/events` → on `{type:"hangup"}` call `endCall()`.
-4. **Pass `context`** to `/api/session/token` with the user's language + service choice.
-4. **Do not** re-greet on every turn — the system prompt already handles that.
-5. **No lead persistence** required for now; agent collects details in conversation only.
+1. **Pre-call screen**: single **Start call** button only — no language or service selectors.
+2. **Call screen**: mic, mute, end call, optional live transcript.
+3. **AI greets first**: on `dc.onopen` or `session.created`, send `response.create` with Radisson greeting.
+4. **Tool bridge**: on `response.function_call_arguments.done` → `POST /api/tools/execute` → send `function_call_output` back on data channel.
+5. **Backend hangup**: save `call_id` → WebSocket `/api/calls/{call_id}/events` → on `{type:"hangup"}` call `endCall()`.
+6. **Transcripts**: save to `POST /api/calls/{call_id}/messages` (MongoDB conversations + optional Firebase).
 
-## Useful Realtime data-channel events
+---
+
+## Firebase memory (chat + user details)
+
+When Firebase is configured on the backend, the AI remembers returning users across calls.
+
+### Setup (backend)
+
+1. Firebase Console → create project → enable **Firestore**
+2. Project settings → Service accounts → **Generate new private key**
+3. Save as `firebase-service-account.json` (local, never commit)
+4. Add to `.env`:
+
+```
+FIREBASE_CREDENTIALS_PATH=./firebase-service-account.json
+FIREBASE_MEMORY_MESSAGE_LIMIT=20
+```
+
+Check: `GET /health` → `"firebase": "enabled"`
+
+### Firestore structure
+
+```
+users/{user_id}
+  name, email, phone, company, service, budget, ...
+
+users/{user_id}/messages/{message_id}
+  call_id, role, text, created_at
+
+users/{user_id}/calls/{call_id}
+  started_at, ended_at, status
+```
+
+### Frontend — stable user id
+
+```javascript
+function getUserId() {
+  let id = localStorage.getItem("innowrap_user_id");
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem("innowrap_user_id", id);
+  }
+  return id;
+}
+```
+
+Pass `user_id` when starting a call. Backend injects previous profile + last 20 messages into the AI prompt automatically.
+
+### Frontend — save messages during call
+
+On Realtime data-channel events, POST each completed line:
+
+```javascript
+async function saveMessage(callId, userId, role, text) {
+  await fetch(`${BACKEND}/api/calls/${callId}/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: userId, role, text }),
+  });
+}
+
+// User finished speaking
+if (event.type === "conversation.item.input_audio_transcription.completed") {
+  await saveMessage(callId, userId, "user", event.transcript);
+}
+
+// Agent finished speaking
+if (event.type === "response.audio_transcript.done") {
+  await saveMessage(callId, userId, "agent", event.transcript);
+}
+```
+
+### Frontend — save user details when collected
+
+When the user shares name, email, company, etc. (from transcript or a form):
+
+```javascript
+await fetch(`${BACKEND}/api/users/${userId}/profile`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    name: "Rohan",
+    email: "rohan@company.com",
+    company: "Acme Corp",
+    service: "Flutter app development",
+  }),
+});
+```
+
+### API reference
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/calls/{call_id}/messages` | Save transcript line |
+| POST | `/api/users/{user_id}/profile` | Save/update lead fields |
+| GET | `/api/users/{user_id}/memory` | Read profile + recent chats |
+
+### On hangup
+
+```javascript
+await fetch(`${BACKEND}/api/calls/${callId}/hangup?user_id=${userId}`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ reason: "Call completed" }),
+});
+```
+
+---
 
 Listen on `dc.onmessage` and branch on `event.type`:
 
@@ -325,11 +500,14 @@ export function useVoiceAgent(backendUrl: string) {
   const [status, setStatus] = useState<"idle"|"connecting"|"live"|"ended">("idle");
   const [transcript, setTranscript] = useState<{ role: "user"|"agent"; text: string }[]>([]);
 
-  async function start(opts: { language: string; context: string }) {
+  async function start() {
+    const userId = getUserId();
     setStatus("connecting");
-    // 1. fetch token from ${backendUrl}/api/session/token
-    // 2. setup RTCPeerConnection + data channel as above
-    // 3. setStatus("live")
+    // 1. POST /api/session/token with { user_id: userId }
+    // 2. setup RTCPeerConnection + data channel
+    // 3. response.create on connect — AI greets and asks language
+    // 4. on transcript events → POST /api/calls/{callId}/messages
+    // 5. setStatus("live")
   }
 
   function stop() {
@@ -360,6 +538,8 @@ OPENAI_REALTIME_MODEL=gpt-realtime
 OPENAI_REALTIME_VOICE=marin
 CORS_ORIGINS=http://localhost:3000,http://localhost:5173
 CLIENT_SECRET_TTL_SECONDS=600
+FIREBASE_CREDENTIALS_PATH=./firebase-service-account.json
+FIREBASE_MEMORY_MESSAGE_LIMIT=20
 ```
 
 ## Agent voice rules (already in system prompt)

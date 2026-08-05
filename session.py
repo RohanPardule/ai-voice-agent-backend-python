@@ -6,7 +6,30 @@ from config import (
     OPENAI_REALTIME_MODEL,
     OPENAI_REALTIME_VOICE,
     SYSTEM_PROMPT,
+    TURN_DETECTION_EAGERNESS,
+    TURN_DETECTION_SILENCE_MS,
+    TURN_DETECTION_TYPE,
 )
+from tools.hotel_tools import tools_as_openai_realtime
+
+
+def _turn_detection() -> dict[str, Any]:
+    """Auto-reply when the guest finishes speaking (create_response=True)."""
+    if TURN_DETECTION_TYPE == "semantic_vad":
+        return {
+            "type": "semantic_vad",
+            "eagerness": TURN_DETECTION_EAGERNESS,
+            "create_response": True,
+            "interrupt_response": True,
+        }
+    return {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": max(300, min(TURN_DETECTION_SILENCE_MS, 1200)),
+        "create_response": True,
+        "interrupt_response": True,
+    }
 
 
 def build_realtime_session(
@@ -29,14 +52,11 @@ def build_realtime_session(
         "type": "realtime",
         "model": OPENAI_REALTIME_MODEL,
         "instructions": instructions,
+        "tools": tools_as_openai_realtime(),
+        "tool_choice": "auto",
         "audio": {
             "input": {
-                "turn_detection": {
-                    "type": "semantic_vad",
-                    "eagerness": "low",
-                    "create_response": True,
-                    "interrupt_response": True,
-                },
+                "turn_detection": _turn_detection(),
                 "transcription": {
                     "model": "gpt-4o-mini-transcribe",
                     **({"language": language} if language else {}),
@@ -44,7 +64,7 @@ def build_realtime_session(
             },
             "output": {
                 "voice": voice or OPENAI_REALTIME_VOICE,
-                "speed": 1.0,
+                "speed": 1.05,
             },
         },
     }
