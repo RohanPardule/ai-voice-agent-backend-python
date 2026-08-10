@@ -8,3 +8,6 @@ pymongo>=4.6.0
 langchain-core>=0.3.0
 langchain-openai>=0.3.0
 langchain-mongodb>=0.6.0
+websockets>=12.0
+starlette
+openai-agents>=0.19.0

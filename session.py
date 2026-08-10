@@ -1,3 +1,7 @@
+"""Session payloads for OpenAI Realtime — driven by Agents SDK RealtimeAgent."""
+
+from __future__ import annotations
+
 from typing import Any
 
 from config import (
@@ -5,12 +9,11 @@ from config import (
     OPENAI_API_BASE,
     OPENAI_REALTIME_MODEL,
     OPENAI_REALTIME_VOICE,
-    SYSTEM_PROMPT,
     TURN_DETECTION_EAGERNESS,
     TURN_DETECTION_SILENCE_MS,
     TURN_DETECTION_TYPE,
 )
-from tools.hotel_tools import tools_as_openai_realtime
+from voice_agent import build_voice_agent, tools_as_openai_realtime
 
 
 def _turn_detection() -> dict[str, Any]:
@@ -38,21 +41,20 @@ def build_realtime_session(
     voice: str | None = None,
     extra_instructions: str | None = None,
 ) -> dict[str, Any]:
-    """Build the OpenAI Realtime session object sent with client_secrets."""
-    instructions = SYSTEM_PROMPT
-    if extra_instructions:
-        instructions = f"{instructions}\n\n# ADDITIONAL CONTEXT\n{extra_instructions}"
-    if language:
-        instructions = (
-            f"{instructions}\n\n# LANGUAGE\n"
-            f"Respond in {language} for the entire conversation unless the user switches."
-        )
+    """Build OpenAI Realtime session config from Agents SDK RealtimeAgent."""
+    agent = build_voice_agent(
+        extra_instructions=extra_instructions,
+        language=language,
+    )
+    instructions = agent.instructions
+    if not isinstance(instructions, str):
+        instructions = str(instructions or "")
 
     return {
         "type": "realtime",
         "model": OPENAI_REALTIME_MODEL,
         "instructions": instructions,
-        "tools": tools_as_openai_realtime(),
+        "tools": tools_as_openai_realtime(agent),
         "tool_choice": "auto",
         "audio": {
             "input": {

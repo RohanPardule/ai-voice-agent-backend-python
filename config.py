@@ -9,6 +9,10 @@ OPENAI_REALTIME_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime")
 OPENAI_REALTIME_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "marin")
 OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
 
+# Public URL of this backend (required for Twilio Media Streams on Railway).
+# Example: https://ai-voice-agent-backend-python-production.up.railway.app
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
 # Token lifetime for ephemeral client secrets (10–7200 seconds).
 CLIENT_SECRET_TTL_SECONDS = int(os.getenv("CLIENT_SECRET_TTL_SECONDS", "600"))
 

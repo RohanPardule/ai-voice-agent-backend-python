@@ -33,12 +33,21 @@ from session import (
     build_client_secret_payload,
     build_webrtc_session_config,
 )
-from tools.hotel_tools import execute_tool, tools_as_openai_realtime
+from twilio_voice import router as twilio_router, twilio_enabled
+from voice_agent import (
+    agent_tool_names,
+    build_voice_agent,
+    execute_agent_tool,
+    tools_as_openai_realtime,
+)
 
 app = FastAPI(
     title="Radisson Hotel Goa Voice Sales Agent API",
-    description="OpenAI Realtime voice agent for Radisson Goa stays — MongoDB catalog + LangChain tools.",
-    version="2.0.0",
+    description=(
+        "OpenAI Agents SDK RealtimeAgent for Radisson Goa stays — "
+        "WebRTC ephemeral tokens + Twilio phone + MongoDB catalog tools."
+    ),
+    version="2.1.0",
 )
 
 app.add_middleware(
@@ -49,6 +58,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(twilio_router)
 
 
 class SessionTokenRequest(BaseModel):
@@ -136,28 +147,41 @@ def _require_api_key() -> str:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    agent = build_voice_agent()
     return {
         "status": "ok",
         "firebase": "enabled" if firebase_enabled() else "disabled",
         "mongodb": "enabled" if mongo_ready() else "disabled",
         "rag": "enabled" if rag_ready() else "disabled",
-        "tools": [t["name"] for t in tools_as_openai_realtime()],
+        "twilio": "enabled" if twilio_enabled() else "disabled",
+        "agents_sdk": "openai-agents",
+        "agent": agent.name,
+        "tools": agent_tool_names(),
     }
 
 
 @app.get("/api/config")
 def public_config() -> dict[str, Any]:
     """Public settings the frontend can use before connecting."""
+    agent = build_voice_agent()
     return {
         "brand": "Radisson Hotel Goa",
         "model": OPENAI_REALTIME_MODEL,
         "default_voice": OPENAI_REALTIME_VOICE,
-        "connection_modes": ["webrtc_ephemeral", "webrtc_unified"],
+        "connection_modes": ["webrtc_ephemeral", "webrtc_unified", "twilio_phone"],
         "recommended_mode": "webrtc_ephemeral",
+        "agents_sdk": {
+            "python": "openai-agents (RealtimeAgent + RealtimeRunner)",
+            "browser": "@openai/agents/realtime (RealtimeAgent + RealtimeSession) with ek_ token",
+            "agent_name": agent.name,
+        },
+        "twilio_enabled": twilio_enabled(),
+        "twilio_incoming_webhook": "/twilio/incoming-call",
         "realtime_calls_url": OPENAI_REALTIME_CALLS_URL,
         "firebase_enabled": firebase_enabled(),
         "mongodb_enabled": mongo_ready(),
-        "tools": [t["name"] for t in tools_as_openai_realtime()],
+        "tools": agent_tool_names(),
+        "tool_schemas": tools_as_openai_realtime(agent),
         "memory": {
             "firebase": firebase_enabled(),
             "mongodb_conversations": mongo_ready(),
@@ -177,12 +201,17 @@ def public_config() -> dict[str, Any]:
 @app.post("/api/session/token")
 async def create_session_token(body: SessionTokenRequest | None = None) -> dict[str, Any]:
     """
-    Mint an ephemeral OpenAI Realtime token (ek_...) for direct client WebRTC.
+    Mint an ephemeral OpenAI Realtime token (ek_...) from Agents SDK RealtimeAgent.
 
-    Frontend flow:
+    Frontend (JS Agents SDK):
     1. POST here → receive token
-    2. Create RTCPeerConnection, add mic, create data channel "oai-events"
-    3. POST SDP offer to OpenAI /v1/realtime/calls with Authorization: Bearer <token>
+    2. new RealtimeAgent({ name, instructions/tools from /api/config })
+    3. new RealtimeSession(agent).connect({ apiKey: token })
+
+    Or raw WebRTC:
+    1. POST here → token
+    2. RTCPeerConnection + oai-events data channel
+    3. POST SDP to OpenAI /v1/realtime/calls with Bearer <token>
     """
     api_key = _require_api_key()
     req = body or SessionTokenRequest()
@@ -207,6 +236,10 @@ async def create_session_token(body: SessionTokenRequest | None = None) -> dict[
     if mongo_memory:
         extra_instructions = f"{extra_instructions}\n\n{mongo_memory}".strip()
 
+    agent = build_voice_agent(
+        extra_instructions=extra_instructions or None,
+        language=req.language,
+    )
     payload = build_client_secret_payload(
         language=req.language,
         voice=req.voice,
@@ -244,7 +277,9 @@ async def create_session_token(body: SessionTokenRequest | None = None) -> dict[
         "memory_loaded": bool(memory_context or mongo_memory),
         "firebase_enabled": firebase_enabled(),
         "mongodb_enabled": mongo_ready(),
-        "tools": [t["name"] for t in tools_as_openai_realtime()],
+        "agents_sdk": "openai-agents",
+        "agent": agent.name,
+        "tools": agent_tool_names(),
     }
 
 
@@ -298,16 +333,17 @@ async def request_hangup(
 @app.post("/api/tools/execute")
 def run_tool(body: ToolExecuteRequest) -> dict[str, Any]:
     """
-    Execute a LangChain hotel catalog tool (MongoDB-backed).
+    Execute an Agents SDK voice tool (MongoDB-backed hotel catalog).
 
     Frontend: when Realtime emits a function call on oai-events, POST here,
     then send function_call_output back on the data channel.
+    (JS RealtimeSession can also run tools client-side if tools are registered.)
     """
     if not mongo_ready():
         raise HTTPException(status_code=503, detail="MongoDB is not configured or unreachable.")
 
-    result = execute_tool(body.name, body.arguments)
-    return {"name": body.name, "result": result}
+    result = execute_agent_tool(body.name, body.arguments)
+    return {"name": body.name, "result": result, "agents_sdk": True}
 
 
 @app.post("/api/rag/search")
